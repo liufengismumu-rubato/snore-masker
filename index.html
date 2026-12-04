@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>鼾声智能掩蔽</title>
+<style>
+:root{--bg:#f6f5f1;--fg:#1d1d1b;--card:#fff;--ac:#3b6cf6;--mut:#76766f;--on:#e8503a;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#15161a;--fg:#ececea;--card:#202228;--ac:#7a9bff;--mut:#9a9aa3;--on:#ff7a63;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#15161a;--fg:#ececea;--card:#202228;--ac:#7a9bff;--mut:#9a9aa3;--on:#ff7a63;color-scheme:dark}
+html,body{margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif}
+main{max-width:480px;margin:0 auto;padding:20px 16px 40px}
+h1{font-size:22px;margin:4px 0 4px}
+p.s{color:var(--mut);font-size:13px;margin:0 0 16px;line-height:1.5}
+.card{background:var(--card);border-radius:16px;padding:16px;margin-bottom:12px}
+.row{display:flex;gap:8px;margin-bottom:10px}
+.row label{flex:1;text-align:center;padding:10px;border-radius:10px;border:1px solid var(--mut);font-size:14px}
+.row input{display:none}
+.row input:checked+span{color:var(--ac);font-weight:600}
+button{width:100%;padding:16px;font-size:17px;border:0;border-radius:14px;background:var(--ac);color:#fff;font-weight:600}
+button.stop{background:var(--on)}
+.meter{height:14px;border-radius:7px;background:rgba(128,128,128,.25);overflow:hidden;margin:8px 0}
+.meter div{height:100%;width:0;background:var(--ac);transition:width .05s}
+.meter.on div{background:var(--on)}
+.stat{display:flex;justify-content:space-between;font-size:14px;padding:4px 0}
+.stat b{font-variant-numeric:tabular-nums}
+input[type=range]{width:100%}
+.lab{font-size:13px;color:var(--mut);margin-top:8px}
+#fname{font-size:12px;color:var(--mut)}
+</style>
+</head>
+<body>
+<main>
+<h1>鼾声智能掩蔽</h1>
+<p class="s">检测鼾声，学习它的频谱，并在鼾声出现前后动态播放贴合的掩蔽噪声。请戴耳机使用，否则声音会被麦克风再次录入。</p>
+
+<div class="card">
+  <div class="row">
+    <label><input type="radio" name="m" value="mic" checked><span>麦克风实时</span></label>
+    <label><input type="radio" name="m" value="file"><span>音频文件测试</span></label>
+  </div>
+  <div class="lab">选择已有的音频文件：</div>
+  <input type="file" id="file" accept="audio/*">
+  <div class="lab">或直接调用系统录音（录完自动载入）：</div>
+  <input type="file" id="rec" accept="audio/*" capture>
+  <div id="fname"></div>
+  <div class="lab">麦克风（连着 AirPods 时请选手机自带的，选完自动重启）：</div>
+  <select id="dev" style="width:100%;padding:8px;margin-top:4px"><option value="">默认</option></select>
+</div>
+
+<div class="card">
+  <button id="go">开始</button>
+  <div class="lab" id="msg" style="color:var(--on)"></div>
+  <div class="lab" id="mic"></div>
+</div>
+
+<div class="card">
+  <div class="meter" id="meter"><div id="bar"></div></div>
+  <div class="stat"><span>状态</span><b id="st">未运行</b></div>
+  <div class="stat"><span>鼾声次数</span><b id="cnt">0</b></div>
+  <div class="stat"><span>估计呼吸周期</span><b id="per">-</b></div>
+</div>
+
+<div class="card">
+  <div class="lab">灵敏度（漏检就调高，误触发就调低）</div>
+  <input type="range" id="sens" min="1" max="9" value="6">
+  <div class="lab">掩蔽音量</div>
+  <input type="range" id="vol" min="0" max="100" value="25">
+</div>
+</main>
+
+<script>
+const $=id=>document.getElementById(id);
+let ctx,an,stream,timer,maskGain,bgains=[],fileData=null,wake=null,running=false;
+let hist=[],recent=[],onsets=[],prof=[],det=false,last=false,count=0,period=0,med=0,mad=1,frame=0,lastOnset=0;
+const centers=Array.from({length:8},(_,i)=>100*Math.pow(10,i/7));
+
+$('file').onchange=async e=>{
+  const f=e.target.files[0]; if(!f) return;
+  fileData=await f.arrayBuffer(); $('fname').textContent=f.name;
+  document.querySelector('input[value=file]').checked=true;
+};
+
+$('rec').onchange=$('file').onchange;
+function median(a){const b=[...a].sort((x,y)=>x-y);return b[Math.floor(b.length/2)]}
+
+async function start(){
+  const mode=document.querySelector('input[name=m]:checked').value;
+  ctx=new (window.AudioContext||window.webkitAudioContext)(); await ctx.resume();
+  an=ctx.createAnalyser(); an.fftSize=2048; an.smoothingTimeConstant=0;
+  try{
+    if(mode==='file'){
+      if(!fileData){msg('请先选择一个音频文件');ctx.close();return}
+      const buf=await ctx.decodeAudioData(fileData.slice(0));
+      const s=ctx.createBufferSource(); s.buffer=buf; s.loop=true;
+      s.connect(an); s.connect(ctx.destination); s.start();
+    }else{
+      const aud={echoCancellation:false,noiseSuppression:false,autoGainControl:false};
+      if($('dev').value) aud.deviceId={exact:$('dev').value};
+      stream=await navigator.mediaDevices.getUserMedia({audio:aud});
+      const tr=stream.getAudioTracks()[0], st=tr.getSettings();
+      const yn=v=>v?'开':'关';
+      $('mic').textContent='当前麦克风：'+tr.label+'｜降噪:'+yn(st.noiseSuppression)+' 回声消除:'+yn(st.echoCancellation)+' 自动增益:'+yn(st.autoGainControl);
+      try{
+        const dv=(await navigator.mediaDevices.enumerateDevices()).filter(x=>x.kind==='audioinput');
+        const cur=$('dev').value||st.deviceId||'';
+        $('dev').innerHTML='<option value="">默认</option>'+dv.map(x=>'<option value="'+x.deviceId+'">'+(x.label||'麦克风')+'</option>').join('');
+        $('dev').value=cur;
+      }catch(e){}
+      ctx.createMediaStreamSource(stream).connect(an);
+    }
+  }catch(err){
+    msg('无法使用麦克风或解码音频：'+(err.name||'')+' '+err.message+'。如果是麦克风被拒绝，请点右上角在浏览器中单独打开此页面，或改用“音频文件测试”。'); ctx.close(); return;
+  }
+  // 掩蔽噪声：白噪声 -> 8 个带通 -> 各自增益 -> 总增益
+  const nb=ctx.createBuffer(1,ctx.sampleRate*2,ctx.sampleRate), d=nb.getChannelData(0);
+  for(let i=0;i<d.length;i++) d[i]=Math.random()*2-1;
+  const ns=ctx.createBufferSource(); ns.buffer=nb; ns.loop=true;
+  maskGain=ctx.createGain(); maskGain.gain.value=0; maskGain.connect(ctx.destination);
+  bgains=centers.map(c=>{
+    const bp=ctx.createBiquadFilter(); bp.type='bandpass'; bp.frequency.value=c; bp.Q.value=2;
+    const g=ctx.createGain(); g.gain.value=0.3; ns.connect(bp); bp.connect(g); g.connect(maskGain); return g;
+  });
+  ns.start();
+  hist=[];recent=[];onsets=[];prof=[];det=false;last=false;count=0;period=0;frame=0;lastOnset=0;
+  $('cnt').textContent=0; $('per').textContent='-';
+  try{wake=await navigator.wakeLock.request('screen')}catch(e){}
+  running=true; timer=setInterval(tick,50);
+  $('go').textContent='停止'; $('go').className='stop';
+}
+
+function stop(){
+  clearInterval(timer); running=false;
+  if(stream) stream.getTracks().forEach(t=>t.stop());
+  if(ctx) ctx.close(); if(wake) wake.release().catch(()=>{});
+  $('go').textContent='开始'; $('go').className=''; $('st').textContent='未运行'; $('bar').style.width='0';
+}
+
+function tick(){
+  const N=an.frequencyBinCount, bin=ctx.sampleRate/an.fftSize, d=new Float32Array(N);
+  an.getFloatFrequencyData(d);
+  const pw=i=>Math.pow(10,d[i]/10);
+  const lo=Math.round(100/bin), hi=Math.round(1000/bin);
+  let e=0; for(let i=lo;i<=hi;i++) e+=pw(i);
+  const edb=10*Math.log10(e+1e-12);
+  hist.push(edb); if(hist.length>6000) hist.shift();
+  if(hist.length>40 && frame%20===0){med=median(hist); mad=median(hist.map(x=>Math.abs(x-med)))+0.5}
+  frame++;
+  const k=10-parseInt($('sens').value);
+  recent.push(hist.length>40 && edb>med+k*mad); if(recent.length>5) recent.shift();
+  det=recent.filter(Boolean).length>=3;
+  const now=ctx.currentTime;
+
+  if(det){ // 学习鼾声频谱 (EMA)
+    centers.forEach((c,i)=>{
+      let b=0; for(let j=Math.round(c/1.3/bin);j<=Math.round(c*1.3/bin);j++) b+=pw(j);
+      prof[i]=prof[i]===undefined?b:0.95*prof[i]+0.05*b;
+    });
+    const mx=Math.max(...prof);
+    bgains.forEach((g,i)=>g.gain.setTargetAtTime(0.1+0.9*Math.sqrt(prof[i]/mx),now,0.3));
+  }
+  if(det&&!last&&now-lastOnset>1.5){ // 新的一次鼾声
+    lastOnset=now; count++; onsets.push(now); if(onsets.length>8) onsets.shift();
+    const iv=[]; for(let i=1;i<onsets.length;i++){const t=onsets[i]-onsets[i-1]; if(t>=2&&t<=8) iv.push(t)}
+    if(iv.length) period=median(iv);
+    $('cnt').textContent=count; $('per').textContent=period?period.toFixed(1)+' 秒':'-';
+  }
+  last=det;
+
+  let target=0.15;
+  if(period&&onsets.length>=2){const t=now-lastOnset; if(t>period-0.5&&t<period+1) target=0.6}
+  if(det) target=1.0;
+  maskGain.gain.setTargetAtTime(target*parseInt($('vol').value)/100*0.8,now,0.15);
+
+  $('bar').style.width=Math.max(0,Math.min(100,(edb-med)/(k*mad+8)*60+10))+'%';
+  $('meter').className='meter'+(det?' on':'');
+  $('st').textContent=hist.length<=40?'校准环境噪声…':det?'检测到鼾声':'待机监听';
+}
+
+function msg(t){$('msg').textContent=t}
+$('dev').onchange=async()=>{if(running){stop();try{await start()}catch(e){msg('出错：'+e.message)}}};
+$('go').onclick=async()=>{msg('');try{if(running)stop();else await start()}catch(e){msg('出错：'+e.message)}};
+</script>
+</body>
+</html>
